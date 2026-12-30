@@ -49,23 +49,44 @@ def scpi_list(frequency, amplitude, duration):
     )
 
 
-def send_scpi(address, commands, timeout=2.0):
-    host, port = parse_address(address)
+_SOCKS = {}  # (host, port) -> the socket kept open between lists (no connect per profile)
+
+
+def _connect(host, port, timeout):
     try:
         sock = socket.create_connection((host, port), timeout=timeout)
     except OSError as exc:
         raise RuntimeError(f'Generator {host}:{port} unreachable ({exc.strerror or exc})') from None
-    try:
-        sock.settimeout(timeout)
-        reply = ''
-        for command in commands:
-            sock.sendall((command + '\n').encode('ascii'))
-            if command.endswith('?'):
+    sock.settimeout(timeout)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return sock
+
+
+def send_scpi(address, commands, timeout=2.0):
+    host, port = parse_address(address)
+    data = ''.join(command + '\n' for command in commands).encode('ascii')  # one write
+    queries = sum(command.endswith('?') for command in commands)
+    for attempt in (0, 1):  # a kept socket the other side closed: connect again, once
+        sock = _SOCKS.pop((host, port), None)
+        fresh = sock is None
+        if fresh:
+            sock = _connect(host, port, timeout)
+        try:
+            sock.sendall(data)
+            reply = ''
+            for _ in range(queries):
                 reply = _read_scpi(sock)
-        if reply.strip() != '1':
-            raise RuntimeError(f'Generator {host}:{port} rejected the list ({reply!r})')
-    finally:
-        sock.close()
+            if queries and not reply:
+                raise ConnectionError('closed')
+        except OSError as exc:
+            sock.close()
+            if fresh or attempt:
+                raise RuntimeError(f'Generator {host}:{port}: no reply ({exc})') from None
+            continue
+        break
+    _SOCKS[(host, port)] = sock
+    if reply.strip() != '1':
+        raise RuntimeError(f'Generator {host}:{port} rejected the list ({reply!r})')
     return host, port
 
 
