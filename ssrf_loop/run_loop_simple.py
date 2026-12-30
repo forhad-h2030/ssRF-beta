@@ -36,12 +36,15 @@ from ssrf_loop.constants import DEFAULT_GEN_ADDR, LSTM_WEIGHTS, RF_PROFILE_WEIGH
 from ssrf_loop import rf_profile
 from ssrf_loop.engine import LoopEngine
 from ssrf_loop.mxg_hardware import playback
+from ssrf_loop.mxg_hardware.mxg_driver import MxgDriver
 from ssrf_loop.generator import GEN_MODE_MXG, GENERATOR_SEND_MODES, stop_generator_output
 from ssrf_loop.nmr import NmrListener, parse_nmr_payload
 from ssrf_loop.sim import snapshot
 
 LOG_COLS = ['n', 'time', 'dropped', 'points', 'bins', 'cycle_ms', 'wait_ms', 'rf_ms', 'send_ms', 'pq_ms', 'total_ms',
-            'drive_ms', 'margin_ms', 'sim_ms', 'P', 'Q', 'sent', 'error']
+            'drive_ms', 'prep_ms', 'load_ms', 'mxg_ms', 'play_ms', 'stop_ms', 'rest_ms', 'margin_ms', 'P', 'Q', 'sent',
+            'error']
+PARTS = ('prep', 'load', 'mxg', 'play', 'stop', 'rest')  # RF gen. = their sum
 NAN = float('nan')
 
 
@@ -49,41 +52,60 @@ class Margin:
     """Sweep start minus the end of the RF pass before it. LabVIEW stamps its own clock; the offset to ours is the
     fastest delivery seen (arrival - send), so a margin reads at most a fraction of a ms high.
 
-    Attaches from outside, so nmr.py and playback.py stay as they are: the listener's line handler keeps the
-    ';sweep start,send time' LabVIEW appends to a TRIG, and the playback's pass function notes when a pass ended."""
+    Attaches from outside, so nmr.py, playback.py and mxg_driver.py stay as they are: the listener's line handler
+    keeps the ';sweep start,send time' LabVIEW appends to a TRIG; the playback's pass and the driver's play_once and
+    finish give RF gen. in parts (prepare, card load, MXG level, play, card stop, rest) and the RF end (play done)."""
 
     def __init__(self, listener):
-        self.rf_end, self.offset, self.last, self.values, self.stamps = None, float('inf'), '', [], ''
-        self.drive_ms = NAN  # the playback thread, start to RF dark (build, load the NI card, play)
-        push, play = listener._push, playback._play
+        self.rf_end, self.offset, self.last, self.values, self.stamps = None, float('inf'), None, [], None
+        self.drive_ms, self.parts, self._t0, self._trig = NAN, {}, 0.0, 0.0  # RF gen. total and parts; TRIG arrival
+        push, play, once, fin = listener._push, playback._play, MxgDriver.play_once, MxgDriver.finish
 
         def _push(blob):
             text = (blob.decode('ascii', 'replace') if isinstance(blob, (bytes, bytearray)) else str(blob)).strip()
-            if text.startswith(';'):
-                self.stamps = text[1:]
+            if text.startswith('TRIG'):
+                self._trig = time.perf_counter()
+            elif text.startswith(';'):
+                self.stamps = self._trig, text[1:]  # with its own TRIG's arrival, whatever the loop is doing
             push(blob)
 
-        def _play(*args):
-            t0 = time.perf_counter()
-            play(*args)
-            self.rf_end = time.perf_counter()
-            self.drive_ms = (self.rf_end - t0) * 1e3
+        def _once(drv, wave, level):
+            parts = {'prep': (time.perf_counter() - self._t0) * 1e3}
+            r = once(drv, wave, level)
+            self._dark = time.perf_counter()  # the pass is out: RF dark
+            self._parts = dict(parts, load=r['load_ms'], mxg=r['mxg_wait_ms'] or 0.0, play=r['card_ms'])
+            return r
 
-        listener._push, playback._play, self._play = _push, _play, play
+        def _finish(drv, rf_off=True):
+            t = time.perf_counter()
+            fin(drv, rf_off)
+            self._parts['stop'] = (time.perf_counter() - t) * 1e3
+
+        def _play(*args):
+            self._t0, self._parts, self._dark = time.perf_counter(), {}, None
+            play(*args)
+            total = (time.perf_counter() - self._t0) * 1e3
+            parts = {k: self._parts.get(k, 0.0) for k in PARTS[:-1]}
+            parts['rest'] = total - sum(parts.values())  # level write, scope feed, idle timer
+            self.parts, self.drive_ms = parts, total
+            self.rf_end = self._dark or time.perf_counter()
+
+        listener._push, playback._play, MxgDriver.play_once, MxgDriver.finish = _push, _play, _once, _finish
+        self._orig = play, once, fin
 
     def detach(self):
-        playback._play = self._play
+        playback._play, MxgDriver.play_once, MxgDriver.finish = self._orig
 
-    def update(self, t_arr, rf_end):
+    def update(self, rf_end):
         stamps = self.stamps
-        if not stamps or stamps == self.last:
+        if not stamps or stamps is self.last:
             return NAN
         self.last = stamps
         try:
-            sweep, sent = (float(x) for x in stamps.split(',')[:2])
+            sweep, sent = (float(x) for x in stamps[1].split(',')[:2])
         except ValueError:
             return NAN
-        self.offset = min(self.offset, t_arr - sent)
+        self.offset = min(self.offset, stamps[0] - sent)
         if rf_end is None:
             return NAN
         m = (sweep + self.offset - rf_end) * 1e3
@@ -112,17 +134,20 @@ def step(eng, payload, axis, sim):
     def send():
         t = time.perf_counter()
         eng.send()
-        sent['ms'], sent['err'] = (time.perf_counter() - t) * 1e3, eng.err
+        sent['at'] = time.perf_counter()
+        sent['ms'], sent['err'] = (sent['at'] - t) * 1e3, eng.err
 
     err = eng._apply_models(y, y, freq, enqueue=False, raise_on_error=False, on_program=send)
     if sim and eng.program is not before and eng.program is not None:
         eng._accept({'powers': eng.program['powers'].copy(), 'duration': eng.program['duration']})
     p, q = eng.pq if eng.pq else (NAN, NAN)
-    bins = re.search(r'(\d+) bins', eng.sent or '')
+    bins = re.search(r'(\d+) bins', eng.sent or '')  # MXG label; tcp: the bins above the cut that were sent
+    bins = int(bins.group(1)) if bins else (rf_profile.trim_rf_program(eng.program, eng.rf_bounds[0])['powers'].size
+                                           if eng.sent and eng.program is not None else '')
     return {
-        'points': y.size, 'bins': int(bins.group(1)) if bins else '', 'rf_ms': round((eng.pulse_dt or 0) * 1e3, 2), 'send_ms': round(sent.get('ms', 0.0), 2),
+        'points': y.size, 'bins': bins, 'rf_ms': round((eng.pulse_dt or 0) * 1e3, 2), 'send_ms': round(sent.get('ms', 0.0), 2),
         'pq_ms': round((eng.pq_dt or 0) * 1e3, 2), 'total_ms': round((time.perf_counter() - t0) * 1e3, 2),
-        'P': round(p, 5), 'Q': round(q, 5), 'sent': eng.sent,
+        'P': round(p, 5), 'Q': round(q, 5), 'sent': eng.sent, '_sent_at': sent.get('at'),
         'error': '; '.join(e for e in (err, sent.get('err', '')) if e),
     }
 
@@ -176,26 +201,30 @@ def main(argv=None):
             if payload is None:
                 continue
             n += 1
-            t_arr, start, rf_end, drive = arrival[0], time.perf_counter(), margin.rf_end, margin.drive_ms  # the pass before
+            t_arr, start, rf_end, drive, parts = (arrival[0], time.perf_counter(), margin.rf_end, margin.drive_ms,
+                                                  margin.parts)  # the pass before
             try:
                 row = step(eng, payload, axis, a.input == 'sim')
             except ValueError as exc:
                 row = {'error': str(exc)}
             if a.input == 'sim':  # the sample evolves (and plays the program) up to now; after the RF, off its path
-                t = time.perf_counter()
                 eng._advance_physics(time.monotonic())
-                row['sim_ms'] = round((time.perf_counter() - t) * 1e3, 2)
+            if a.mode != GEN_MODE_MXG and row.get('sent'):  # tcp: the server answers once the pass has played
+                margin.rf_end, margin.drive_ms = row.pop('_sent_at'), row['send_ms']
+            row.pop('_sent_at', None)
             cycle = (t_arr - prev) * 1e3 if prev else NAN
             prev = t_arr
             stale = n <= 2 or dropped or start - t_arr > 0.02  # MXG warm-up, or a backlog pairs the wrong pass
-            m = margin.update(t_arr, None if stale else rf_end)
+            m = margin.update(None if stale else rf_end)
             row.update(n=n, time=f'{time.time():.3f}', dropped=dropped, cycle_ms=round(cycle, 1),
-                       wait_ms=round((start - t_arr) * 1e3, 2), drive_ms=round(drive, 2), margin_ms=round(m, 2))
+                       wait_ms=round((start - t_arr) * 1e3, 2), drive_ms=round(drive, 2), margin_ms=round(m, 2),
+                       **{f'{k}_ms': round(v, 2) for k, v in parts.items()})
             if n % a.every:
                 continue
             print(f"#{n} {row.get('points', 0)} pts {row.get('bins', '?')} bins | wait {row['wait_ms']:.1f} + RF {row.get('rf_ms', 0):.1f} + send {row.get('send_ms', 0):.1f}"
                   f" + P/Q {row.get('pq_ms', 0):.1f} = {row.get('total_ms', 0):.1f} ms | cycle {cycle:.0f} ms"
-                  f" | RF gen {drive:.1f} | margin {m:+.1f} ms"
+                  f" | RF gen {drive:.1f}{' (' + ' '.join(f'{k} {v:.1f}' for k, v in parts.items()) + ')' if parts else ''}"
+                  f" | margin {m:+.1f} ms"
                   f" | P {row.get('P', NAN):.4f} Q {row.get('Q', NAN):.4f}"
                   f"{f' | dropped {dropped}' if dropped else ''}{f' | ' + row['error'] if row.get('error') else ''}",
                   flush=True)
