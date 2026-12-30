@@ -42,8 +42,9 @@ def stop_playback():
 
 
 def play_power_profile(freq, powers, u_max, seconds, *, bin_us=10.0, step_us=0.0, mxg_address=None,
-                       async_run=True):
-    """One pass of the inferred program, then RF dark until the next. seconds (RF on time) is not used here."""
+                       async_run=True, on_out=None):
+    """One pass of the inferred program, then RF dark until the next. seconds (RF on time) is not used here.
+    on_out() is called once the pass is out, before the card stop."""
     global _last_error
     setup, cal = load_calibration() if _mxg is None else (_mxg.setup, _cal)
     if mxg_address and '::' in str(mxg_address) and str(mxg_address) != setup.mxg_address:  # not a VISA address: the json's
@@ -60,7 +61,7 @@ def play_power_profile(freq, powers, u_max, seconds, *, bin_us=10.0, step_us=0.0
     def _run():
         global _last_error
         try:
-            _play(rows, timing, setup, cal)
+            _play(rows, timing, setup, cal, on_out)
         except Exception as exc:  # any failure: RF off, MXG and card released; the next profile reconnects
             _last_error = str(exc) if isinstance(exc, (MxgError, DriveError)) else f'{type(exc).__name__}: {exc}'
             print(f'MXG: {_last_error}')
@@ -76,7 +77,7 @@ def play_power_profile(freq, powers, u_max, seconds, *, bin_us=10.0, step_us=0.0
     return label
 
 
-def _play(rows, timing, setup, cal):
+def _play(rows, timing, setup, cal, on_out=None):
     global _mxg, _cal, _idle
     with _lock:
         _cancel_idle()
@@ -93,6 +94,8 @@ def _play(rows, timing, setup, cal):
         lead = setup.lead_dark_us if _mxg.rf_on else setup.lead_us
         t_rf_on = time.time()
         _mxg.play_once(one_run(*build_waveforms(drive, cal, setup), setup, cal, lead), level)
+        if on_out:
+            on_out()
         _mxg.finish(rf_off=False)  # the last sample is dark (AM down, FM parked): RF stays on until the next
         _publish(drive, timing, t_rf_on)
         _idle = threading.Timer(float(setup.idle_off_s), _idle_off)

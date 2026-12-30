@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import socket
+import time
 
 import numpy as np
 
@@ -20,7 +21,7 @@ from ssrf_loop.mxg_hardware.rf_calibration import load_calibration
 
 def handle(conn, a):
     """One client connection: lines until it closes; each *OPC? plays the list sent before it."""
-    lists, buf = {}, b''
+    lists, buf, first = {}, b'', None  # first: when this list's first line arrived
     while True:
         try:
             chunk = conn.recv(65536)
@@ -28,10 +29,12 @@ def handle(conn, a):
             continue
         if not chunk:
             return
+        t_rx = time.perf_counter()
         buf += chunk
         while b'\n' in buf:
             raw, buf = buf.split(b'\n', 1)
             line = raw.decode('ascii', errors='replace').strip()
+            first = first or t_rx
             head, _, rest = line.partition(' ')
             key = head.upper().replace('SOURCE:', 'SOUR:')
             if key in ('SOUR:LIST:FREQ', 'SOUR:LIST:POW'):
@@ -39,21 +42,32 @@ def handle(conn, a):
             elif key == '*IDN?':
                 conn.sendall(b'ssRF-beta mxg_hardware tcp_server\n')
             elif key == '*OPC?':
-                conn.sendall((play(lists, a) + '\n').encode('ascii'))
+                sent = []
+
+                def out():  # the pass is out: answer now, the card stops after
+                    conn.sendall(b'1\n')
+                    sent.append(time.perf_counter())
+
+                reply = play(lists, a, out)
+                if not sent:
+                    conn.sendall((reply + '\n').encode('ascii'))
+                    print(reply)
+                else:  # after the reply: how long the list took to arrive, and *OPC? -> '1'
+                    print(f'played {len(lists["SOUR:LIST:FREQ"])} bins | list arrived over {(t_rx - first) * 1e3:.2f} '
+                          f'ms | answered {(sent[0] - t_rx) * 1e3:.2f} ms after *OPC?')
+                first = None
 
 
-def play(lists, a):
-    """'1' once the pass is out, else the reason."""
+def play(lists, a, on_out):
+    """Plays the list; on_out() once the pass is out (then the card stops), else the reason."""
     freq, powers = lists.get('SOUR:LIST:FREQ'), lists.get('SOUR:LIST:POW')
     if freq is None or powers is None or len(freq) != len(powers) or not len(freq):
         return 'error: need SOUR:LIST:FREQ and SOUR:LIST:POW of the same length'
     try:
         playback.play_power_profile(freq, powers, float(powers.max()), 0.0, bin_us=a.bin_us, step_us=0.0,
-                                    mxg_address=a.address, async_run=False)
+                                    mxg_address=a.address, async_run=False, on_out=on_out)
     except Exception as exc:  # refused profile, no MXG, card error: the client sees why
-        print(f'refused: {exc}')
         return f'error: {exc}'
-    print(f'played {len(freq)} bins')
     return '1'
 
 
@@ -77,6 +91,7 @@ def main():
             except socket.timeout:
                 continue
             conn.settimeout(0.5)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with conn:
                 handle(conn, a)
     except KeyboardInterrupt:
